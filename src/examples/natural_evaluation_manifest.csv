@@ -1,0 +1,3 @@
+query,training,hmm,dataset,strategy,sample_size,seed
+data/work/gv_v1/gvpa_split/validation.fasta,data/work/gv_v1/gvpa_split/train.fasta,data/pfam/PF00741.hmm.gz,GvpA,natural_validation,38,42
+data/work/gv_v1/gvpa_split/test.fasta,data/work/gv_v1/gvpa_split/train.fasta,data/pfam/PF00741.hmm.gz,GvpA,natural_test,74,42
