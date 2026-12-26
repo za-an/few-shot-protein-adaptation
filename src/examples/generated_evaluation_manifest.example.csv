@@ -1,0 +1,4 @@
+query,training,hmm,dataset,strategy,sample_size,seed
+/path/to/generated_baseline.fasta,data/work/pf00512_v1/split/train_100.fasta,data/pfam/PF00512.hmm.gz,PF00512,baseline,100,1
+/path/to/generated_lora.fasta,data/work/pf00512_v1/split/train_100.fasta,data/pfam/PF00512.hmm.gz,PF00512,lora,100,1
+/path/to/generated_gvpa.fasta,data/work/gv_v1/gvpa_split/train.fasta,data/pfam/PF00741.hmm.gz,GvpA,lora,all,1

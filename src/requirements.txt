@@ -1,0 +1,14 @@
+# G02-GVD01 数据与评估模块（src/）Python 依赖
+# 推荐运行环境：Linux / WSL2，Python >= 3.10（独立虚拟环境）
+#
+# 说明：
+# - src/pfam.py, src/verify_pfam.py, src/gv.py, src/verify_gv.py, src/evaluate_manifest.py
+#   仅依赖 Python 标准库（>= 3.10）。
+# - src/evaluate.py 的序列局部比对一致度依赖 Biopython。
+# - 系统级生物信息学工具（需在 PATH 中可用）：
+#   - HMMER 3.3.2（hmmpress, hmmsearch）
+#   - MMseqs2（easy-cluster，已实测版本 32b48e93affa7df07b0c4331cff06cac1741716e）
+# - 完整虚拟环境依赖快照（含 PyTorch/Transformers/PEFT 等训练依赖）保存在本地：
+#   results/env/requirements-freeze.txt
+
+biopython==1.89
