@@ -8,13 +8,19 @@ import csv
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import random
 import shutil
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from . import output_store
+else:
+    import output_store
+
+validate_output_target = output_store.validate_output_target
 
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 SPLITS = ("train", "validation", "test")
@@ -38,19 +44,6 @@ FULL_OWNED_SUB = {"validation": VALIDATION_OWNED, "gvpa_split": GVPA_SPLIT_OWNED
 def require(condition: bool, message: str = "校验失败") -> None:
     if not condition:
         raise ValueError(message)
-
-
-def write_json_atomic(path: Path, value: object) -> None:
-    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def sha256(path: Path) -> str:
@@ -204,55 +197,6 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
     return result
 
 
-def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    for entry in path.iterdir():
-        if entry.name not in owned_top:
-            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
-        if owned_sub and entry.name in owned_sub:
-            if not entry.is_dir():
-                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
-            allowed = owned_sub[entry.name]
-            for child in entry.iterdir():
-                if child.name not in allowed:
-                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
-
-
-def validate_output_target(path: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    if path.exists():
-        if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝覆盖符号链接或根目录")
-        if not path.is_dir():
-            raise ValueError(f"输出路径已存在且不是目录：{path}")
-        if any(path.iterdir()):
-            if not force:
-                raise FileExistsError(f"输出目录非空：{path}；使用新目录或显式 --force")
-            check_owned_entries(path, owned_top, owned_sub)
-
-
-def prepare_output(path: Path, force: bool, owned_top: frozenset[str] = FULL_OWNED_TOP, owned_sub: dict[str, frozenset[str]] | None = FULL_OWNED_SUB) -> None:
-    validate_output_target(path, force, owned_top, owned_sub)
-    if path.exists() and any(path.iterdir()):
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def atomic_replace_dir(staging: Path, target: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    validate_output_target(target, force, owned_top, owned_sub)
-    backup: Path | None = None
-    if target.exists():
-        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
-        backup.rmdir()
-        os.replace(target, backup)
-    try:
-        os.replace(staging, target)
-    except BaseException:
-        if backup is not None and backup.exists() and not target.exists():
-            os.replace(backup, target)
-        raise
-    if backup is not None and backup.exists():
-        shutil.rmtree(backup)
-
-
 def cluster_gvpa(input_path: Path, output: Path, args: argparse.Namespace) -> dict:
     output.mkdir(parents=True)
     records = read_fasta(input_path)
@@ -336,6 +280,11 @@ def main() -> None:
         parser.error("相似度/覆盖度须在 [0,1]，threads 必须大于 0")
     if not args.input_dir.is_dir() or not (args.input_dir / "GvpA.fasta").is_file() or not (args.input_dir / "natural_gvp.fasta").is_file():
         parser.error(f"输入目录缺少必需文件（GvpA.fasta / natural_gvp.fasta）：{args.input_dir}")
+    with output_store.output_lock(args.output_dir) as backup:
+        build_outputs(args, parser, backup)
+
+
+def build_outputs(args: argparse.Namespace, parser: argparse.ArgumentParser, backup: Path) -> None:
     if args.validation_only:
         split_summary_path = args.output_dir / "gvpa_split/split_summary.json"
         if not split_summary_path.is_file():
@@ -348,22 +297,25 @@ def main() -> None:
         staging = Path(tempfile.mkdtemp(prefix=".validation.staging_", dir=args.output_dir))
         try:
             validation = validate_gv(args.input_dir, staging)
-            atomic_replace_dir(staging, val_target, args.force, VALIDATION_OWNED)
+            result = {"validation": validation, "gvpa_split": split}
+            validate_output_target(val_target, args.force, VALIDATION_OWNED)
+            output_store.replace_directory(
+                staging, val_target, backup, manifest=result,
+                audit=args.output_dir / "independent_verification.json",
+            )
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        result = {"validation": validation, "gvpa_split": split}
-        write_json_atomic(args.output_dir / "manifest.json", result)
     else:
         validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, FULL_OWNED_SUB)
-        args.output_dir.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{args.output_dir.name}.staging_", dir=args.output_dir.parent))
         try:
             validation = validate_gv(args.input_dir, staging / "validation")
             split = cluster_gvpa(args.input_dir / "GvpA.fasta", staging / "gvpa_split", args)
             result = {"validation": validation, "gvpa_split": split}
             write_json(staging / "manifest.json", result)
-            atomic_replace_dir(staging, args.output_dir, args.force, FULL_OWNED_TOP, FULL_OWNED_SUB)
+            validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, FULL_OWNED_SUB)
+            output_store.replace_directory(staging, args.output_dir, backup)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise

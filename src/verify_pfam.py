@@ -5,10 +5,14 @@ from collections import Counter
 import csv
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
-import tempfile
+
+if __package__:
+    from . import output_store
+else:
+    import output_store
+
 
 AA20 = set("ACDEFGHIKLMNPQRSTVWY")
 SPLITS = ("train", "validation", "test")
@@ -18,19 +22,6 @@ SIZES = (100, 1000, 10000)
 def require(condition: bool, message: str = "审计校验失败") -> None:
     if not condition:
         raise ValueError(message)
-
-
-def write_json_atomic(path: Path, value: object) -> None:
-    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def read_fasta(path: Path) -> dict[str, str]:
@@ -74,6 +65,13 @@ def main():
     parser.add_argument("--run-dir", type=Path, default=Path("data/work/pf00512_v1"))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    output = args.output or args.run_dir / "split/independent_verification.json"
+    with output_store.output_lock(args.run_dir):
+        output_store.retire_audit(args.run_dir, output)
+        verify_run(args, output)
+
+
+def verify_run(args: argparse.Namespace, output: Path) -> None:
     root = args.run_dir
     pre_dir, cluster_dir, split_dir = root / "preprocess", root / "cluster", root / "split"
 
@@ -256,8 +254,7 @@ def main():
         "assertions": {**required_checks, "cross_cluster_pairwise_identity_guarantee": False},
         "output_sha256": {path.relative_to(root).as_posix(): sha256(path) for path in required},
     }
-    output = args.output or split_dir / "independent_verification.json"
-    write_json_atomic(output, result)
+    output_store.write_json_atomic(output, result)
     print(json.dumps({k: result[k] for k in ("status", "source_records", "record_status_counts", "unique_sequences", "clusters", "split_unique_counts", "split_unique_percentages", "train_subset_counts")}, ensure_ascii=False, indent=2))
 
 

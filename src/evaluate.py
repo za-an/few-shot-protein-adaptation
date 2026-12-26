@@ -13,13 +13,18 @@ import gzip
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from . import output_store
+else:
+    import output_store
+
 
 VERSION = "1.0.0"
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -221,53 +226,8 @@ def pairwise_metrics(query: Path, output: Path) -> dict:
     return result
 
 
-def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    for entry in path.iterdir():
-        if entry.name not in owned_top:
-            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
-        if owned_sub and entry.name in owned_sub:
-            if not entry.is_dir():
-                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
-            allowed = owned_sub[entry.name]
-            for child in entry.iterdir():
-                if child.name not in allowed:
-                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
-
-
 def validate_output_target(path: Path, force: bool) -> None:
-    if path.exists():
-        if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝覆盖符号链接或根目录")
-        if not path.is_dir():
-            raise ValueError(f"输出路径已存在且不是目录：{path}")
-        if any(path.iterdir()):
-            if not force:
-                raise FileExistsError(f"输出目录非空：{path}")
-            check_owned_entries(path, EVAL_OWNED_TOP, EVAL_OWNED_SUB)
-
-
-def prepare_output(path: Path, force: bool) -> None:
-    validate_output_target(path, force)
-    if path.exists() and any(path.iterdir()):
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def atomic_replace_dir(staging: Path, target: Path, force: bool) -> None:
-    validate_output_target(target, force)
-    backup: Path | None = None
-    if target.exists():
-        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
-        backup.rmdir()
-        os.replace(target, backup)
-    try:
-        os.replace(staging, target)
-    except BaseException:
-        if backup is not None and backup.exists() and not target.exists():
-            os.replace(backup, target)
-        raise
-    if backup is not None and backup.exists():
-        shutil.rmtree(backup)
+    output_store.validate_output_target(path, force, EVAL_OWNED_TOP, EVAL_OWNED_SUB)
 
 
 def main() -> None:
@@ -331,7 +291,9 @@ def main() -> None:
         metrics["status"] = "partial" if args.skip_pairwise or args.skip_hmm else "complete"
         metrics["interpretation"] = "HMM 通过只表示家族匹配筛查；各指标分别描述合法性、多样性、内部重复和训练记忆，不合并为单一总分。"
         write_json(staging / "metrics.json", metrics)
-        atomic_replace_dir(staging, args.output_dir, args.force)
+        with output_store.output_lock(args.output_dir) as backup:
+            validate_output_target(args.output_dir, args.force)
+            output_store.replace_directory(staging, args.output_dir, backup)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

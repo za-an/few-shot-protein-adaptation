@@ -11,7 +11,6 @@ import csv
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
@@ -20,6 +19,12 @@ import subprocess
 import sys
 import tempfile
 from typing import Iterable
+
+if __package__:
+    from . import output_store
+else:
+    import output_store
+
 
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 SPLITS = ("train", "validation", "test")
@@ -44,19 +49,6 @@ def split_owned_names() -> frozenset[str]:
         "split_summary.json", "verification.json", "independent_verification.json",
         *(f"train_{size}.fasta" for size in SIZES),
     })
-
-
-def write_json_atomic(path: Path, value: object) -> None:
-    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def sha256(path: Path) -> str:
@@ -387,55 +379,21 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    for entry in path.iterdir():
-        if entry.name not in owned_top:
-            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
-        if owned_sub and entry.name in owned_sub:
-            if not entry.is_dir():
-                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
-            allowed = owned_sub[entry.name]
-            for child in entry.iterdir():
-                if child.name not in allowed:
-                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
+def full_layout() -> dict[str, frozenset[str]]:
+    return {"preprocess": PREPROCESS_OWNED, "cluster": CLUSTER_OWNED, "split": split_owned_names()}
 
 
-def validate_output_target(path: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    if path.exists():
-        if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝覆盖符号链接或文件系统根目录")
-        if not path.is_dir():
-            raise ValueError(f"输出路径已存在且不是目录：{path}")
-        if any(path.iterdir()):
-            if not force:
-                raise FileExistsError(f"输出目录非空，使用新目录或显式 --force：{path}")
-            check_owned_entries(path, owned_top, owned_sub)
-
-
-def prepare_output(path: Path, force: bool, owned_top: frozenset[str] | None = None, owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    """兼容旧调用：先校验非空与文件归属，不破坏包含无关文件的目录。"""
-    allowed = owned_top if owned_top is not None else FULL_OWNED_TOP
-    validate_output_target(path, force, allowed, owned_sub)
-    if path.exists() and any(path.iterdir()):
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=True)
-
-
-def atomic_replace_dir(staging: Path, target: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
-    validate_output_target(target, force, owned_top, owned_sub)
-    backup: Path | None = None
-    if target.exists():
-        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
-        backup.rmdir()
-        os.replace(target, backup)
-    try:
-        os.replace(staging, target)
-    except BaseException:
-        if backup is not None and backup.exists() and not target.exists():
-            os.replace(backup, target)
-        raise
-    if backup is not None and backup.exists():
-        shutil.rmtree(backup)
+def prepare_output(
+    path: Path, force: bool, owned_top: frozenset[str] | None = None,
+    owned_sub: dict[str, frozenset[str]] | None = None,
+) -> None:
+    """Compatibility helper for callers preparing a fresh directory."""
+    if owned_top is None:
+        owned_top, owned_sub = FULL_OWNED_TOP, full_layout()
+    with output_store.output_lock(path) as backup:
+        output_store.validate_output_target(path, force, owned_top, owned_sub)
+        with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            output_store.replace_directory(Path(staging), path, backup)
 
 
 def main() -> None:
@@ -459,8 +417,13 @@ def main() -> None:
     if not args.input.is_file():
         parser.error(f"输入 Stockholm 文件不存在：{args.input}")
 
+    with output_store.output_lock(args.output_dir) as backup:
+        build_outputs(args, parser, backup)
+
+
+def build_outputs(args: argparse.Namespace, parser: argparse.ArgumentParser, backup: Path) -> None:
     split_owned = split_owned_names()
-    full_owned_sub = {"preprocess": PREPROCESS_OWNED, "cluster": CLUSTER_OWNED, "split": split_owned}
+    full_owned_sub = full_layout()
 
     if args.split_only:
         pre_dir = args.output_dir / "preprocess"
@@ -473,24 +436,29 @@ def main() -> None:
             parser.error("当前输入与已完成预处理的 SHA-256 不一致")
         if "counts" not in preprocess_summary:
             parser.error("preprocess_summary.json 缺少 counts 字段")
-        validate_output_target(split_target, args.force, split_owned)
+        output_store.validate_output_target(split_target, args.force, split_owned)
+        manifest_path = args.output_dir / "manifest.json"
+        prior = read_json(manifest_path) if manifest_path.is_file() else {}
+        if not isinstance(prior, dict):
+            parser.error("现有 manifest.json 格式错误")
+
         staging = Path(tempfile.mkdtemp(prefix=".split.staging_", dir=args.output_dir))
         try:
             split_summary = split(pre_dir, cluster_dir, staging, args.seed)
             checks = verify(pre_dir, cluster_dir, staging)
-            atomic_replace_dir(staging, split_target, args.force, split_owned)
+            # The earlier run owns the settings of the reused output.
+            manifest = {
+                **prior, "schema_version": VERSION, "preprocess": preprocess_summary["counts"],
+                "cluster_parameters": prior.get("cluster_parameters"),
+                "split": split_summary, "verification": checks,
+            }
+            output_store.validate_output_target(split_target, args.force, split_owned)
+            output_store.replace_directory(staging, split_target, backup, manifest=manifest)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        manifest = {
-            "schema_version": VERSION, "preprocess": preprocess_summary["counts"],
-            "cluster_parameters": {key: getattr(args, key) for key in ("min_seq_id", "coverage", "cov_mode", "cluster_mode", "threads")},
-            "split": split_summary, "verification": checks,
-        }
-        write_json_atomic(args.output_dir / "manifest.json", manifest)
     else:
-        validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
-        args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+        output_store.validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
         staging = Path(tempfile.mkdtemp(prefix=f".{args.output_dir.name}.staging_", dir=args.output_dir.parent))
         try:
             preprocess_summary = preprocess(args.input, staging / "preprocess")
@@ -503,7 +471,8 @@ def main() -> None:
                 "split": split_summary, "verification": checks,
             }
             write_json(staging / "manifest.json", manifest)
-            atomic_replace_dir(staging, args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
+            output_store.validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
+            output_store.replace_directory(staging, args.output_dir, backup)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise

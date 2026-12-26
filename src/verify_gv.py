@@ -5,11 +5,15 @@ from collections import Counter
 import csv
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
-import tempfile
 import zipfile
+
+if __package__:
+    from . import output_store
+else:
+    import output_store
+
 
 AA20 = set("ACDEFGHIKLMNPQRSTVWY")
 
@@ -17,19 +21,6 @@ AA20 = set("ACDEFGHIKLMNPQRSTVWY")
 def require(condition: bool, message: str = "审计校验失败") -> None:
     if not condition:
         raise ValueError(message)
-
-
-def write_json_atomic(path: Path, value: object) -> None:
-    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def read_fasta(path: Path) -> list[tuple[str, str]]:
@@ -100,7 +91,13 @@ def main():
     parser.add_argument("--run-dir", type=Path, default=Path("data/work/gv_v1"))
     parser.add_argument("--gv-zip", type=Path, default=None, help="可选：原始 gv.zip 路径，核对 CRC 与 design 目录 119 个文件一致性")
     args = parser.parse_args()
+    output = args.run_dir / "independent_verification.json"
+    with output_store.output_lock(args.run_dir):
+        output_store.retire_audit(args.run_dir, output)
+        verify_run(args, output)
 
+
+def verify_run(args: argparse.Namespace, output: Path) -> None:
     fastas = sorted(args.input_dir.glob("*.fasta"))
     a3ms = sorted(args.input_dir.glob("*.a3m"))
     require(len(fastas) == 16, f"预期 16 份 FASTA，实际 {len(fastas)}")
@@ -235,8 +232,7 @@ def main():
         "assertions": {**required_checks, "gv_zip_design_verified": zip_check is not None},
         "output_sha256": collect_output_sha256(args.run_dir),
     }
-    output = args.run_dir / "independent_verification.json"
-    write_json_atomic(output, result)
+    output_store.write_json_atomic(output, result)
     print(json.dumps({key: result[key] for key in ("status", "records_excluding_natural_alias", "unique_sequences", "within_file_exact_duplicates", "ambiguous_records", "gvpa_cross_family_records", "gvpa_shared_record_id_with_gvpj", "gvpa_clusters", "gvpa_split_counts", "gvpa_split_percentages")}, ensure_ascii=False, indent=2))
 
 
