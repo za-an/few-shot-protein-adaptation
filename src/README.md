@@ -40,7 +40,7 @@ python3 src/pfam.py \
   --cluster-mode 0 --seed 42 --threads 8
 ```
 
-脚本固定向 MMseqs2 传入 `--single-step-clustering 1`，不需要也不接受同名 CLI 参数。默认输出目录非空时拒绝覆盖；只有明确需要重建同一版本时才加 `--force`。
+默认输出目录非空时拒绝覆盖；显式传入 `--force` 时，脚本先完成输入与摘要校验，并核对目标目录中只包含本任务可识别的产出文件，在独立临时目录重建且通过内部验证后再原子替换旧目录（输入不符、运行中断或目录混有无关文件时均完整保留原有文件）。
 
 ### 口径
 
@@ -147,4 +147,4 @@ python3 src/verify_gv.py
 
 - **PF00512 v1**：输入 461,978 条；有效 461,926 条；唯一序列 372,092 条；完全重复 89,834 条；含 `X` 排除 52 条；聚类 29,948 簇；train/validation/test 唯一序列 297,677/37,872/36,543（80.0009%/10.1781%/9.8210%）；嵌套子集 100/1,000/10,000 及全训练集均通过独立逐条审计；PF00512 HMMER 在天然 `train_100`、`validation`、`test` 上全序列 `E-value < 1e-5` 通过率均为 100%。
 - **GvpA v1**：15 类别 23,589 条记录与 15 份 A3M 校验通过；`data/gv.zip` CRC 及 `design/` 119 文件逐项核对一致；GvpA 856 条聚类 53 簇，train/validation/test 为 744/38/74；天然 `validation`/`test` 对 `PF00741.hmm.gz` 统一评测完成。
-- **单元测试**：`tests/test_pfam.py`、`tests/test_gv.py`、`tests/test_evaluate.py` 共 15 项测试全部通过。
+- **单元测试**：`tests/test_pfam.py`、`tests/test_gv.py`、`tests/test_evaluate.py` 共 23 项测试在 WSL2（普通模式与 `python -O`）全部通过，`tests/test_pfam.py`（10 项）与 `tests/test_gv.py`（5 项）在原生 Windows（普通模式与 `python -O`）亦全部通过。

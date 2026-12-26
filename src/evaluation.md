@@ -44,7 +44,7 @@ python src/evaluate_manifest.py \
   --output-root results/evaluation_v1
 ```
 
-每行生成独立明细和日志，`summary.csv` 汇总所有条件。默认拒绝覆盖已有非空评测目录，避免不同实验互相覆盖。
+每行生成独立明细和日志，`summary.csv` 汇总所有条件。启动前会先校验整张清单是否存在重复运行标识，以及目标目录、日志文件和 `summary.csv` 是否已存在；日志与汇总均采用独占写入，避免覆盖或截断已有实验记录（每批请使用新的 `--output-root`）。
 
 ## 指标口径
 

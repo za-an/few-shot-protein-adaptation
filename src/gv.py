@@ -8,15 +8,49 @@ import csv
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
 import subprocess
 import sys
+import tempfile
 
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
 SPLITS = ("train", "validation", "test")
 VERSION = "1.0.0"
+
+VALIDATION_OWNED = frozenset({
+    "file_summary.csv", "a3m_summary.csv", "all_records.csv",
+    "cross_family_duplicates.csv", "gvpa_cross_family_duplicates.csv",
+    "validation_summary.json",
+})
+GVPA_SPLIT_OWNED = frozenset({
+    "clusters.csv", "clusters_all_seqs.fasta", "clusters_cluster.tsv",
+    "clusters_rep_seq.fasta", "command.json", "input.fasta", "mmseqs.log",
+    "split_summary.json", "test.fasta", "train.fasta", "unique_splits.csv",
+    "validation.fasta", "work",
+})
+FULL_OWNED_TOP = frozenset({"manifest.json", "validation", "gvpa_split", "independent_verification.json"})
+FULL_OWNED_SUB = {"validation": VALIDATION_OWNED, "gvpa_split": GVPA_SPLIT_OWNED}
+
+
+def require(condition: bool, message: str = "校验失败") -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def write_json_atomic(path: Path, value: object) -> None:
+    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def sha256(path: Path) -> str:
@@ -71,7 +105,7 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
         raise ValueError(f"预期 16 FASTA/15 A3M，实际 {len(fastas)}/{len(a3ms)}")
     natural = (input_dir / "natural_gvp.fasta").read_bytes()
     gvpa = (input_dir / "GvpA.fasta").read_bytes()
-    assert natural == gvpa, "natural_gvp.fasta 不再是 GvpA 的原样别名，拒绝静默排除"
+    require(natural == gvpa, "natural_gvp.fasta 不再是 GvpA 的原样别名，拒绝静默排除")
     records = []
     summary = []
     totals = Counter()
@@ -109,9 +143,9 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
             counts.setdefault(zero_field, 0)
         summary.append({"family": family, "file": path.name, "sha256": sha256(path), **counts})
         totals.update(counts)
-    assert len(records) == 23589, len(records)
-    assert totals["empty_header"] == 0 and totals["empty_sequence"] == 0
-    assert totals["duplicate_record_ids"] == 0
+    require(len(records) == 23589, f"预期 23589 条记录，实际 {len(records)}")
+    require(totals["empty_header"] == 0 and totals["empty_sequence"] == 0, "GV 存在空标题或空序列")
+    require(totals["duplicate_record_ids"] == 0, "GV 存在文件内重复记录 ID")
     groups = defaultdict(list)
     for index, record in enumerate(records):
         groups[record["sequence"]].append(index)
@@ -132,8 +166,8 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
                     "other_families": ";".join(other_families), "other_record_ids": ";".join(r["record_id"] for r in other),
                     "shared_record_id_with_GvpJ": any(r["family"] == "GvpJ" and r["record_id"] == records[i]["record_id"] for r in other),
                 })
-    assert len(gvpa_cross) == 37, len(gvpa_cross)
-    assert sum(row["shared_record_id_with_GvpJ"] for row in gvpa_cross) == 30
+    require(len(gvpa_cross) == 37, f"预期 GvpA 跨类完全重复 37 条，实际 {len(gvpa_cross)}")
+    require(sum(row["shared_record_id_with_GvpJ"] for row in gvpa_cross) == 30, "预期 GvpA 与 GvpJ 共用记录号 30 条")
     write_csv(output / "file_summary.csv", ["family", "file", "sha256", "records", "unique_sequences", "empty_header", "empty_sequence", "duplicate_record_ids", "within_file_duplicate_records", "ambiguous_records", "char_X", "char_B"], summary)
     fields = ["input_order", "family", "source_file", "record_id", "header", "sequence", "length", "ambiguous_characters"]
     write_csv(output / "all_records.csv", fields, records)
@@ -152,7 +186,7 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
             "empty_header": a3m_empty_header,
             "empty_sequence": a3m_empty_seq,
         })
-    assert all(row["empty_header"] == 0 and row["empty_sequence"] == 0 for row in a3m_summary), "A3M 存在空标题或空序列"
+    require(all(row["empty_header"] == 0 and row["empty_sequence"] == 0 for row in a3m_summary), "A3M 存在空标题或空序列")
     write_csv(output / "a3m_summary.csv", ["file", "size_bytes", "sha256", "records", "empty_header", "empty_sequence"], a3m_summary)
     result = {
         "schema_version": VERSION, "input_dir": str(input_dir), "fasta_files": len(fastas), "a3m_files": len(a3ms),
@@ -170,14 +204,53 @@ def validate_gv(input_dir: Path, output: Path) -> dict:
     return result
 
 
-def prepare_output(path: Path, force: bool) -> None:
-    if path.exists() and any(path.iterdir()):
-        if not force:
-            raise FileExistsError(f"输出目录非空：{path}；使用新目录或显式 --force")
+def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    for entry in path.iterdir():
+        if entry.name not in owned_top:
+            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
+        if owned_sub and entry.name in owned_sub:
+            if not entry.is_dir():
+                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
+            allowed = owned_sub[entry.name]
+            for child in entry.iterdir():
+                if child.name not in allowed:
+                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
+
+
+def validate_output_target(path: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    if path.exists():
         if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝清空符号链接或根目录")
+            raise ValueError("拒绝覆盖符号链接或根目录")
+        if not path.is_dir():
+            raise ValueError(f"输出路径已存在且不是目录：{path}")
+        if any(path.iterdir()):
+            if not force:
+                raise FileExistsError(f"输出目录非空：{path}；使用新目录或显式 --force")
+            check_owned_entries(path, owned_top, owned_sub)
+
+
+def prepare_output(path: Path, force: bool, owned_top: frozenset[str] = FULL_OWNED_TOP, owned_sub: dict[str, frozenset[str]] | None = FULL_OWNED_SUB) -> None:
+    validate_output_target(path, force, owned_top, owned_sub)
+    if path.exists() and any(path.iterdir()):
         shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_replace_dir(staging: Path, target: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    validate_output_target(target, force, owned_top, owned_sub)
+    backup: Path | None = None
+    if target.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
+        backup.rmdir()
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists() and not target.exists():
+            os.replace(backup, target)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup)
 
 
 def cluster_gvpa(input_path: Path, output: Path, args: argparse.Namespace) -> dict:
@@ -261,19 +334,39 @@ def main() -> None:
     args = parser.parse_args()
     if not 0 <= args.min_seq_id <= 1 or not 0 <= args.coverage <= 1 or args.threads < 1:
         parser.error("相似度/覆盖度须在 [0,1]，threads 必须大于 0")
+    if not args.input_dir.is_dir() or not (args.input_dir / "GvpA.fasta").is_file() or not (args.input_dir / "natural_gvp.fasta").is_file():
+        parser.error(f"输入目录缺少必需文件（GvpA.fasta / natural_gvp.fasta）：{args.input_dir}")
     if args.validation_only:
         split_summary_path = args.output_dir / "gvpa_split/split_summary.json"
         if not split_summary_path.is_file():
             parser.error("--validation-only 需要已存在的 gvpa_split/split_summary.json")
-        prepare_output(args.output_dir / "validation", args.force)
-        validation = validate_gv(args.input_dir, args.output_dir / "validation")
         split = json.loads(split_summary_path.read_text(encoding="utf-8"))
+        if split.get("source_sha256") != sha256(args.input_dir / "GvpA.fasta"):
+            parser.error("当前 GvpA.fasta 与已完成划分的 SHA-256 不一致")
+        val_target = args.output_dir / "validation"
+        validate_output_target(val_target, args.force, VALIDATION_OWNED)
+        staging = Path(tempfile.mkdtemp(prefix=".validation.staging_", dir=args.output_dir))
+        try:
+            validation = validate_gv(args.input_dir, staging)
+            atomic_replace_dir(staging, val_target, args.force, VALIDATION_OWNED)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        result = {"validation": validation, "gvpa_split": split}
+        write_json_atomic(args.output_dir / "manifest.json", result)
     else:
-        prepare_output(args.output_dir, args.force)
-        validation = validate_gv(args.input_dir, args.output_dir / "validation")
-        split = cluster_gvpa(args.input_dir / "GvpA.fasta", args.output_dir / "gvpa_split", args)
-    result = {"validation": validation, "gvpa_split": split}
-    write_json(args.output_dir / "manifest.json", result)
+        validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, FULL_OWNED_SUB)
+        args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{args.output_dir.name}.staging_", dir=args.output_dir.parent))
+        try:
+            validation = validate_gv(args.input_dir, staging / "validation")
+            split = cluster_gvpa(args.input_dir / "GvpA.fasta", staging / "gvpa_split", args)
+            result = {"validation": validation, "gvpa_split": split}
+            write_json(staging / "manifest.json", result)
+            atomic_replace_dir(staging, args.output_dir, args.force, FULL_OWNED_TOP, FULL_OWNED_SUB)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     print(json.dumps({"gv_counts": validation["counts"], "cross_family_unique_sequences": validation["cross_family_unique_sequences"], "gvpa_cross_family_exact_records": validation["gvpa_cross_family_exact_records"], "gvpa_shared_record_id_with_gvpj": validation["gvpa_shared_record_id_with_gvpj"], "gvpa_split": split["split_counts"], "gvpa_clusters": split["clusters"]}, ensure_ascii=False, indent=2))
 
 

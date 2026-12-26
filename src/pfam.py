@@ -11,12 +11,14 @@ import csv
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Iterable
 
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
@@ -24,6 +26,37 @@ SPLITS = ("train", "validation", "test")
 SIZES = (100, 1000, 10000)
 ID_PATTERN = re.compile(r"^[^\s/]+/[1-9][0-9]*-[1-9][0-9]*$")
 VERSION = "1.0.0"
+
+PREPROCESS_OWNED = frozenset({"records.tsv", "unique.fasta", "preprocess_summary.json"})
+CLUSTER_OWNED = frozenset({"command.json", "mmseqs.log", "clusters_cluster.tsv", "clusters_rep_seq.fasta", "clusters_all_seqs.fasta", "work"})
+FULL_OWNED_TOP = frozenset({"manifest.json", "preprocess", "cluster", "split"})
+
+
+def require(condition: bool, message: str = "校验失败") -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def split_owned_names() -> frozenset[str]:
+    return frozenset({
+        "clusters.tsv", "unique_splits.tsv", "all_records.tsv",
+        "train.fasta", "validation.fasta", "test.fasta", "train_all.fasta",
+        "split_summary.json", "verification.json", "independent_verification.json",
+        *(f"train_{size}.fasta" for size in SIZES),
+    })
+
+
+def write_json_atomic(path: Path, value: object) -> None:
+    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp_", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def sha256(path: Path) -> str:
@@ -175,10 +208,8 @@ def preprocess(source: Path, output: Path) -> dict:
                 print(f"预处理 {counts['raw_records']} 条", flush=True)
     if not ended or expected is None or counts["raw_records"] != expected:
         raise ValueError(f"Stockholm 完整性不符：SQ={expected}，解析={counts['raw_records']}，结束标记={ended}")
-    if counts["valid_records"] != counts["unique_sequences"] + counts["duplicate_records"]:
-        raise AssertionError("有效记录勾稽失败")
-    if counts["raw_records"] != counts["valid_records"] + counts["excluded_records"]:
-        raise AssertionError("原始记录勾稽失败")
+    require(counts["valid_records"] == counts["unique_sequences"] + counts["duplicate_records"], "有效记录勾稽失败")
+    require(counts["raw_records"] == counts["valid_records"] + counts["excluded_records"], "原始记录勾稽失败")
     fasta(unique_path, ((name, seq) for seq, name in representatives.items()))
     summary = {
         "schema_version": VERSION, "source": str(source), "source_sha256": sha256(source),
@@ -304,38 +335,38 @@ def verify(preprocess_dir: Path, cluster_dir: Path, split_dir: Path) -> dict:
     rows = read_csv(split_dir / "unique_splits.tsv")
     all_rows = read_csv(split_dir / "all_records.tsv")
     clusters = read_csv(split_dir / "clusters.tsv")
-    assert len(raw) == len(all_rows)
-    assert len(rows) == len(unique)
-    assert {r["record_id"] for r in rows} == set(unique)
-    assert len({r["record_id"] for r in rows}) == len(rows)
-    assert len({r["cluster_id"] for r in rows}) == len(clusters)
+    require(len(raw) == len(all_rows), "原始记录数与 all_records.tsv 不一致")
+    require(len(rows) == len(unique), "唯一序列数与 unique_splits.tsv 不一致")
+    require({r["record_id"] for r in rows} == set(unique), "unique_splits.tsv 记录 ID 与唯一序列不一致")
+    require(len({r["record_id"] for r in rows}) == len(rows), "unique_splits.tsv 存在重复 ID")
+    require(len({r["cluster_id"] for r in rows}) == len(clusters), "聚类簇数与 clusters.tsv 不一致")
     cluster_split = {r["cluster_id"]: r["split"] for r in clusters}
-    assert all(cluster_split[r["cluster_id"]] == r["split"] for r in rows)
-    assert len({r["split"] for r in clusters}) == 3
+    require(all(cluster_split[r["cluster_id"]] == r["split"] for r in rows), "存在跨集合泄漏的聚类簇")
+    require(len({r["split"] for r in clusters}) == 3, "三分集未覆盖全部三个集合")
     for split_name in SPLITS:
         records = read_fasta(split_dir / f"{split_name}.fasta")
         expected = {r["record_id"] for r in rows if r["split"] == split_name}
-        assert set(records) == expected
-        assert all(records[name] == unique[name] for name in records)
+        require(set(records) == expected, f"{split_name}.fasta 记录集合与清单不一致")
+        require(all(records[name] == unique[name] for name in records), f"{split_name}.fasta 序列内容与预处理不一致")
     train_all = read_fasta(split_dir / "train_all.fasta")
-    assert set(train_all) == {r["record_id"] for r in rows if r["split"] == "train"}
+    require(set(train_all) == {r["record_id"] for r in rows if r["split"] == "train"}, "train_all.fasta 与 train 清单不一致")
     previous = set()
     for size in SIZES:
         current = read_fasta(split_dir / f"train_{size}.fasta")
-        assert len(current) == size
-        assert previous < set(current) <= set(train_all)
-        assert all(current[name] == unique[name] for name in current)
+        require(len(current) == size, f"train_{size}.fasta 规模不符")
+        require(previous < set(current) <= set(train_all), f"train_{size}.fasta 嵌套关系不成立")
+        require(all(current[name] == unique[name] for name in current), f"train_{size}.fasta 序列内容与预处理不一致")
         previous = set(current)
     row_by_id = {r["record_id"]: r for r in rows}
     for old, new in zip(raw, all_rows):
-        assert old["record_id"] == new["record_id"] and old["sequence"] == new["sequence"]
+        require(old["record_id"] == new["record_id"] and old["sequence"] == new["sequence"], "all_records.tsv 与预处理记录顺序或内容不符")
         if old["status"] == "excluded":
-            assert new["split"] == "excluded" and not new["cluster_id"]
+            require(new["split"] == "excluded" and not new["cluster_id"], "排除记录归属标记错误")
         else:
             expected = row_by_id[old["representative_id"]]
-            assert new["cluster_id"] == expected["cluster_id"] and new["split"] == expected["split"]
-            assert new["train_subset_size"] == expected["train_subset_size"]
-    assert len({r["sequence"] for r in raw if r["status"] != "excluded"}) == len(unique)
+            require(new["cluster_id"] == expected["cluster_id"] and new["split"] == expected["split"], "重复记录继承代表簇/划分失败")
+            require(new["train_subset_size"] == expected["train_subset_size"], "重复记录继承子集标签失败")
+    require(len({r["sequence"] for r in raw if r["status"] != "excluded"}) == len(unique), "去重后唯一序列数勾稽失败")
     summary = read_json(split_dir / "split_summary.json")
     checks = {
         "status": "passed", "raw_records_accounted": len(all_rows),
@@ -356,14 +387,55 @@ def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def prepare_output(path: Path, force: bool) -> None:
-    if path.exists() and any(path.iterdir()):
-        if not force:
-            raise FileExistsError(f"输出目录非空，使用新目录或显式 --force：{path}")
+def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    for entry in path.iterdir():
+        if entry.name not in owned_top:
+            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
+        if owned_sub and entry.name in owned_sub:
+            if not entry.is_dir():
+                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
+            allowed = owned_sub[entry.name]
+            for child in entry.iterdir():
+                if child.name not in allowed:
+                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
+
+
+def validate_output_target(path: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    if path.exists():
         if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝清空符号链接或文件系统根目录")
+            raise ValueError("拒绝覆盖符号链接或文件系统根目录")
+        if not path.is_dir():
+            raise ValueError(f"输出路径已存在且不是目录：{path}")
+        if any(path.iterdir()):
+            if not force:
+                raise FileExistsError(f"输出目录非空，使用新目录或显式 --force：{path}")
+            check_owned_entries(path, owned_top, owned_sub)
+
+
+def prepare_output(path: Path, force: bool, owned_top: frozenset[str] | None = None, owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    """兼容旧调用：先校验非空与文件归属，不破坏包含无关文件的目录。"""
+    allowed = owned_top if owned_top is not None else FULL_OWNED_TOP
+    validate_output_target(path, force, allowed, owned_sub)
+    if path.exists() and any(path.iterdir()):
         shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_replace_dir(staging: Path, target: Path, force: bool, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    validate_output_target(target, force, owned_top, owned_sub)
+    backup: Path | None = None
+    if target.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
+        backup.rmdir()
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists() and not target.exists():
+            os.replace(backup, target)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup)
 
 
 def main() -> None:
@@ -378,31 +450,63 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mmseqs", default="mmseqs")
     parser.add_argument("--split-only", action="store_true", help="复用已完成的 preprocess/cluster，仅重建 split；用于不改变聚类的划分修订")
-    parser.add_argument("--force", action="store_true", help="仅清空本任务指定的非空输出目录")
+    parser.add_argument("--force", action="store_true", help="仅在验证目录全为本任务产物后，于重建成功时原子替换")
     args = parser.parse_args()
     if not 0 <= args.min_seq_id <= 1 or not 0 <= args.coverage <= 1:
         parser.error("相似度与覆盖度必须在 [0,1]")
     if args.threads < 1:
         parser.error("threads 必须大于 0")
+    if not args.input.is_file():
+        parser.error(f"输入 Stockholm 文件不存在：{args.input}")
+
+    split_owned = split_owned_names()
+    full_owned_sub = {"preprocess": PREPROCESS_OWNED, "cluster": CLUSTER_OWNED, "split": split_owned}
+
     if args.split_only:
-        if not (args.output_dir / "preprocess/unique.fasta").is_file() or not (args.output_dir / "cluster/clusters_cluster.tsv").is_file():
-            parser.error("--split-only 需要已完成的 preprocess/unique.fasta 和 cluster/clusters_cluster.tsv")
-        prepare_output(args.output_dir / "split", args.force)
-        preprocess_summary = read_json(args.output_dir / "preprocess/preprocess_summary.json")
-        if preprocess_summary["source_sha256"] != sha256(args.input):
+        pre_dir = args.output_dir / "preprocess"
+        cluster_dir = args.output_dir / "cluster"
+        split_target = args.output_dir / "split"
+        if not (pre_dir / "unique.fasta").is_file() or not (pre_dir / "records.tsv").is_file() or not (pre_dir / "preprocess_summary.json").is_file() or not (cluster_dir / "clusters_cluster.tsv").is_file():
+            parser.error("--split-only 需要已完成的 preprocess（unique.fasta/records.tsv/preprocess_summary.json）和 cluster/clusters_cluster.tsv")
+        preprocess_summary = read_json(pre_dir / "preprocess_summary.json")
+        if preprocess_summary.get("source_sha256") != sha256(args.input):
             parser.error("当前输入与已完成预处理的 SHA-256 不一致")
+        if "counts" not in preprocess_summary:
+            parser.error("preprocess_summary.json 缺少 counts 字段")
+        validate_output_target(split_target, args.force, split_owned)
+        staging = Path(tempfile.mkdtemp(prefix=".split.staging_", dir=args.output_dir))
+        try:
+            split_summary = split(pre_dir, cluster_dir, staging, args.seed)
+            checks = verify(pre_dir, cluster_dir, staging)
+            atomic_replace_dir(staging, split_target, args.force, split_owned)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        manifest = {
+            "schema_version": VERSION, "preprocess": preprocess_summary["counts"],
+            "cluster_parameters": {key: getattr(args, key) for key in ("min_seq_id", "coverage", "cov_mode", "cluster_mode", "threads")},
+            "split": split_summary, "verification": checks,
+        }
+        write_json_atomic(args.output_dir / "manifest.json", manifest)
     else:
-        prepare_output(args.output_dir, args.force)
-        preprocess_summary = preprocess(args.input, args.output_dir / "preprocess")
-        cluster(args.output_dir / "preprocess", args.output_dir / "cluster", args)
-    split_summary = split(args.output_dir / "preprocess", args.output_dir / "cluster", args.output_dir / "split", args.seed)
-    checks = verify(args.output_dir / "preprocess", args.output_dir / "cluster", args.output_dir / "split")
-    manifest = {
-        "schema_version": VERSION, "preprocess": preprocess_summary["counts"],
-        "cluster_parameters": {key: getattr(args, key) for key in ("min_seq_id", "coverage", "cov_mode", "cluster_mode", "threads")},
-        "split": split_summary, "verification": checks,
-    }
-    write_json(args.output_dir / "manifest.json", manifest)
+        validate_output_target(args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
+        args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f".{args.output_dir.name}.staging_", dir=args.output_dir.parent))
+        try:
+            preprocess_summary = preprocess(args.input, staging / "preprocess")
+            cluster(staging / "preprocess", staging / "cluster", args)
+            split_summary = split(staging / "preprocess", staging / "cluster", staging / "split", args.seed)
+            checks = verify(staging / "preprocess", staging / "cluster", staging / "split")
+            manifest = {
+                "schema_version": VERSION, "preprocess": preprocess_summary["counts"],
+                "cluster_parameters": {key: getattr(args, key) for key in ("min_seq_id", "coverage", "cov_mode", "cluster_mode", "threads")},
+                "split": split_summary, "verification": checks,
+            }
+            write_json(staging / "manifest.json", manifest)
+            atomic_replace_dir(staging, args.output_dir, args.force, FULL_OWNED_TOP, full_owned_sub)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
     print(json.dumps({"counts": preprocess_summary["counts"], "split": split_summary["split_unique_counts"], "clusters": split_summary["clusters"], "verification": checks["status"]}, ensure_ascii=False, indent=2))
 
 

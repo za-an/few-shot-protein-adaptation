@@ -13,14 +13,30 @@ import gzip
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 
 VERSION = "1.0.0"
 AA20 = frozenset("ACDEFGHIKLMNPQRSTVWY")
+EVAL_OWNED_TOP = frozenset({"metrics.json", "hmm", "nearest_training", "pairwise"})
+EVAL_OWNED_SUB = {
+    "hmm": frozenset({
+        "profile.hmm", "profile.hmm.h3f", "profile.hmm.h3i", "profile.hmm.h3m", "profile.hmm.h3p",
+        "hmmpress.log", "command.json", "hmmsearch.log", "hits.tbl", "per_sequence.csv", "summary.json",
+    }),
+    "nearest_training": frozenset({"per_sequence.csv", "summary.json"}),
+    "pairwise": frozenset({"pairwise_identities.csv", "summary.json"}),
+}
+
+
+def require(condition: bool, message: str = "校验失败") -> None:
+    if not condition:
+        raise ValueError(message)
 
 
 def sha256(path: Path) -> str:
@@ -149,7 +165,7 @@ def alignment_matches(aligner, left: str, right: str, alphabet: frozenset[str] |
         return 0, 0
     matches = aligned_residues = 0
     for (ls, le), (rs, re) in zip(*alignment.aligned):
-        assert le - ls == re - rs
+        require(le - ls == re - rs, "局部比对片段长度不一致")
         matches += sum(a == b for a, b in zip(left[ls:le], right[rs:re]))
         aligned_residues += le - ls
     return matches, aligned_residues
@@ -170,7 +186,7 @@ def nearest_metrics(query: Path, training: Path, output: Path) -> dict:
             identity = matches / min(len(sequence), len(target))
             if best is None or identity > best["nearest_identity"]:
                 best = {"training_record_id": target_header.split()[0], "training_input_order": target_index + 1, "nearest_identity": identity, "identical_residues": matches, "alignment_length": aligned, "query_length": len(sequence), "training_length": len(target)}
-        assert best is not None and 0 <= best["nearest_identity"] <= 1
+        require(best is not None and 0 <= best["nearest_identity"] <= 1, "最近邻一致度超出 [0, 1]")
         rows.append({"input_order": index, "record_id": header.split()[0], **best, "exact_training_match": sequence in target_set})
     with (output / "per_sequence.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]), lineterminator="\n")
@@ -194,7 +210,7 @@ def pairwise_metrics(query: Path, output: Path) -> dict:
             left, right = records[i][1], records[j][1]
             matches, aligned = alignment_matches(aligner, left, right, alphabet)
             identity = matches / min(len(left), len(right))
-            assert 0 <= identity <= 1
+            require(0 <= identity <= 1, "两两一致度超出 [0, 1]")
             rows.append((names[i], names[j], identity, matches, aligned))
     with (output / "pairwise_identities.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
@@ -205,14 +221,53 @@ def pairwise_metrics(query: Path, output: Path) -> dict:
     return result
 
 
-def prepare_output(path: Path, force: bool) -> None:
-    if path.exists() and any(path.iterdir()):
-        if not force:
-            raise FileExistsError(f"输出目录非空：{path}")
+def check_owned_entries(path: Path, owned_top: frozenset[str], owned_sub: dict[str, frozenset[str]] | None = None) -> None:
+    for entry in path.iterdir():
+        if entry.name not in owned_top:
+            raise ValueError(f"输出目录包含非本任务产出文件，拒绝覆盖：{entry}")
+        if owned_sub and entry.name in owned_sub:
+            if not entry.is_dir():
+                raise ValueError(f"输出目录中预期子目录为普通文件，拒绝覆盖：{entry}")
+            allowed = owned_sub[entry.name]
+            for child in entry.iterdir():
+                if child.name not in allowed:
+                    raise ValueError(f"子目录包含非本任务产出文件，拒绝覆盖：{child}")
+
+
+def validate_output_target(path: Path, force: bool) -> None:
+    if path.exists():
         if path.is_symlink() or path == Path(path.anchor):
-            raise ValueError("拒绝清空符号链接或根目录")
+            raise ValueError("拒绝覆盖符号链接或根目录")
+        if not path.is_dir():
+            raise ValueError(f"输出路径已存在且不是目录：{path}")
+        if any(path.iterdir()):
+            if not force:
+                raise FileExistsError(f"输出目录非空：{path}")
+            check_owned_entries(path, EVAL_OWNED_TOP, EVAL_OWNED_SUB)
+
+
+def prepare_output(path: Path, force: bool) -> None:
+    validate_output_target(path, force)
+    if path.exists() and any(path.iterdir()):
         shutil.rmtree(path)
     path.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_replace_dir(staging: Path, target: Path, force: bool) -> None:
+    validate_output_target(target, force)
+    backup: Path | None = None
+    if target.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.backup_", dir=target.parent))
+        backup.rmdir()
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists() and not target.exists():
+            os.replace(backup, target)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup)
 
 
 def main() -> None:
@@ -234,8 +289,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.ngram < 1 or args.threads < 1 or args.evalue_threshold <= 0:
         parser.error("ngram/threads 必须为正，E-value 阈值必须大于 0")
-    prepare_output(args.output_dir, args.force)
+    if not args.query.is_file():
+        parser.error(f"query FASTA 不存在：{args.query}")
+    if not args.training.is_file():
+        parser.error(f"training FASTA 不存在：{args.training}")
+    if not args.skip_hmm and not args.hmm.is_file():
+        parser.error(f"HMM 文件不存在：{args.hmm}")
     records = read_fasta(args.query)
+    read_fasta(args.training)
+    validate_output_target(args.output_dir, args.force)
     sequences = [sequence for _, sequence in records]
     non_aa20_chars: dict[str, int] = {}
     non_aa20_records = 0
@@ -260,12 +322,19 @@ def main() -> None:
         "length_stats": stats([len(sequence) for sequence in sequences]),
         "percentile_method": "线性插值，position=(n-1)*p",
     }
-    metrics["hmm"] = {"status": "skipped"} if args.skip_hmm else hmm_metrics(args.query, args.hmm, args.output_dir / "hmm", args.evalue_threshold, args.threads)
-    metrics["nearest_training"] = nearest_metrics(args.query, args.training, args.output_dir / "nearest_training")
-    metrics["pairwise"] = {"status": "skipped"} if args.skip_pairwise else pairwise_metrics(args.query, args.output_dir / "pairwise")
-    metrics["status"] = "partial" if args.skip_pairwise or args.skip_hmm else "complete"
-    metrics["interpretation"] = "HMM 通过只表示家族匹配筛查；各指标分别描述合法性、多样性、内部重复和训练记忆，不合并为单一总分。"
-    write_json(args.output_dir / "metrics.json", metrics)
+    args.output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{args.output_dir.name}.staging_", dir=args.output_dir.parent))
+    try:
+        metrics["hmm"] = {"status": "skipped"} if args.skip_hmm else hmm_metrics(args.query, args.hmm, staging / "hmm", args.evalue_threshold, args.threads)
+        metrics["nearest_training"] = nearest_metrics(args.query, args.training, staging / "nearest_training")
+        metrics["pairwise"] = {"status": "skipped"} if args.skip_pairwise else pairwise_metrics(args.query, staging / "pairwise")
+        metrics["status"] = "partial" if args.skip_pairwise or args.skip_hmm else "complete"
+        metrics["interpretation"] = "HMM 通过只表示家族匹配筛查；各指标分别描述合法性、多样性、内部重复和训练记忆，不合并为单一总分。"
+        write_json(staging / "metrics.json", metrics)
+        atomic_replace_dir(staging, args.output_dir, args.force)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
 
 

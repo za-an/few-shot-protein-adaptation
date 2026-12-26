@@ -1,7 +1,8 @@
-"""GV 校验、A3M 检查与独立复核器的回归测试。"""
+"""GV 校验、A3M 检查、跨平台路径键与独立复核器的回归测试。"""
 
 import csv
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,24 +24,24 @@ class GvValidationTest(unittest.TestCase):
     def test_verify_gv_zip_checks_crc_and_design_files(self):
         design = self.root / "design"
         (design / "data").mkdir(parents=True)
-        (design / "data/GvpA.fasta").write_text(">a1\nACDE\n", encoding="utf-8")
-        (design / "notes.txt").write_text("ok\n", encoding="utf-8")
+        (design / "data/GvpA.fasta").write_bytes(b">a1\nACDE\n")
+        (design / "notes.txt").write_bytes(b"ok\n")
         zip_path = self.root / "gv.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("gv/design/data/GvpA.fasta", ">a1\nACDE\n")
-            zf.writestr("gv/design/notes.txt", "ok\n")
+            zf.writestr("gv/design/data/GvpA.fasta", b">a1\nACDE\n")
+            zf.writestr("gv/design/notes.txt", b"ok\n")
         info = verify_gv.verify_gv_zip(zip_path, design)
         self.assertTrue(info["crc_ok"])
         self.assertEqual(info["design_files_checked"], 2)
         self.assertEqual(info["design_sha256_mismatches"], 0)
 
-        # 内容被改动时应抛出断言失败
+        # 内容被改动时应抛出显式 ValueError（不依赖 assert，-O 下同样生效）
         (design / "notes.txt").write_text("tampered\n", encoding="utf-8")
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             verify_gv.verify_gv_zip(zip_path, design)
 
     def test_output_sha256_not_empty_under_work_parent_dir(self):
-        # 复现并回归验证：当 run_dir 位于 work/ 下时，只排除相对路径内的 work/，不排除 run_dir 本身的产物
+        # 复现并回归验证：当 run_dir 位于 work/ 下时，只排除相对路径内的 work/，且跨平台统一使用 POSIX 正斜杠键
         run_dir = self.root / "data/work/gv_v1"
         (run_dir / "validation").mkdir(parents=True)
         (run_dir / "gvpa_split/work/tmp_sub").mkdir(parents=True)
@@ -54,6 +55,7 @@ class GvValidationTest(unittest.TestCase):
         self.assertIn("gvpa_split/train.fasta", hashed)
         self.assertNotIn("gvpa_split/work/tmp_sub/scratch.txt", hashed)
         self.assertNotIn("independent_verification.json", hashed)
+        self.assertTrue(all("\\" not in key for key in hashed))
 
     def test_read_fasta_and_zero_fill_csv(self):
         fasta = self.root / "sample.fasta"
@@ -68,6 +70,34 @@ class GvValidationTest(unittest.TestCase):
         with out_csv.open(encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle))
         self.assertEqual(rows[0]["empty_header"], "0")
+
+    def test_gv_force_rejects_foreign_file_without_deleting(self):
+        target = self.root / "gv_out"
+        target.mkdir()
+        foreign = target / "manual_notes.txt"
+        foreign.write_text("keep me\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "非本任务产出文件"):
+            gv.validate_output_target(target, True, gv.FULL_OWNED_TOP, gv.FULL_OWNED_SUB)
+        self.assertEqual(foreign.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_verify_gv_fails_in_normal_and_optimized_mode_without_passed_output(self):
+        bad_input = self.root / "bad_gv_data"
+        bad_input.mkdir()
+        (bad_input / "GvpA.fasta").write_text(">a1\nACDE\n", encoding="utf-8")
+        (bad_input / "natural_gvp.fasta").write_text(">a1\nZZZZ\n", encoding="utf-8")
+        run_dir = self.root / "gv_run"
+        run_dir.mkdir()
+        out_json = run_dir / "independent_verification.json"
+        script = Path(__file__).resolve().parents[1] / "src/verify_gv.py"
+        for extra_flags in ([], ["-O"]):
+            out_json.unlink(missing_ok=True)
+            proc = subprocess.run(
+                [sys.executable, *extra_flags, str(script), "--input-dir", str(bad_input), "--run-dir", str(run_dir)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"flags={extra_flags} 应返回非零退出码")
+            self.assertFalse(out_json.exists(), f"flags={extra_flags} 失败时不应写出 passed 文件")
 
 
 if __name__ == "__main__":
